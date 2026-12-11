@@ -117,6 +117,7 @@ def menu():
     unread = sum(counts(p)[0] for p in db["accounts"])
     return M([
         [B("➕ إضافة رقم", callback_data="add_num"), B("➕ إضافة كروب", callback_data="add_grp")],
+        [B("📥 استيراد جلسة جاهزة", callback_data="import_session")],
         [B("🗑 حذف رقم", callback_data="del_num"), B("🗑 حذف كروب", callback_data="del_grp")],
         [B(SETTINGS["interval"][0], callback_data="set:interval"), B(SETTINGS["need"][0], callback_data="set:need")],
         [B(SETTINGS["window"][0], callback_data="set:window"), B(SETTINGS["force"][0], callback_data="set:force")],
@@ -299,6 +300,11 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d == "add_num":
         ctx.user_data["state"] = "phone"
         await q.message.reply_text("أرسل الرقم بصيغة دولية مثل: +966500000000")
+    elif d == "import_session":
+        ctx.user_data["state"] = "import_session"
+        await q.message.reply_text(
+            "📥 أرسل ملف الجلسة (.txt) أو الصق نص الجلسة (Telethon String Session) مباشرة.\n"
+            "هذه جلسة منفصلة كلياً عن أي بوت آخر يستخدم نفس الرقم.")
     elif d == "add_grp":
         ctx.user_data["state"] = "group"
         await q.message.reply_text("أرسل @username أو الآيدي (مثل -1001234567890)\nولازم الحسابات تكون أعضاء فيه.")
@@ -409,6 +415,8 @@ async def texts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text("الصيغة: 0-7 أو أرسل 0 للإيقاف.")
         save(); ctx.user_data.clear()
         await update.message.reply_text("تم ✅", reply_markup=menu())
+    elif st == "import_session":
+        await _import_session_raw(update, ctx, t)
     elif st == "group":
         db["groups"].append(t); save()
         ctx.user_data.clear()
@@ -438,6 +446,50 @@ async def texts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         item["done"] = True; save()
         ctx.user_data.clear()
         await update.message.reply_text("تم الرد ✅", reply_markup=M([[B("🔙 رجوع للحساب", callback_data=f"acc:{p}:0")]]))
+
+async def _import_session_raw(update, ctx, raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return await update.message.reply_text("❌ النص فارغ، أرسل نص الجلسة أو ارفعها كملف.")
+    client = TelegramClient(StringSession(raw), API_ID, API_HASH)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            ctx.user_data.clear()
+            return await update.message.reply_text(
+                "❌ الجلسة غير صالحة أو منتهية. تأكد منها وأعد المحاولة.", reply_markup=menu())
+        me = await client.get_me()
+    except Exception as e:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        ctx.user_data.clear()
+        return await update.message.reply_text(f"❌ فشل الاستيراد: {e}", reply_markup=menu())
+
+    phone = ("+" + me.phone) if me and me.phone else f"imported_{me.id}"
+    if phone in db["accounts"]:
+        await client.disconnect()
+        ctx.user_data.clear()
+        return await update.message.reply_text("⚠️ هذا الرقم مسجَّل بالفعل في البوت.", reply_markup=menu())
+
+    await finish_login(update, ctx, client, phone)
+
+
+@owner
+async def import_session_file(update, ctx):
+    if ctx.user_data.get("state") != "import_session":
+        return
+    doc = update.message.document
+    try:
+        f = await ctx.bot.get_file(doc.file_id)
+        buf = await f.download_as_bytearray()
+        raw = bytes(buf).decode("utf-8", errors="ignore")
+    except Exception as e:
+        return await update.message.reply_text(f"❌ تعذّر قراءة الملف: {e}")
+    await _import_session_raw(update, ctx, raw)
+
 
 async def finish_login(update, ctx, client, phone):
     me = await client.get_me()
@@ -718,6 +770,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, texts))
+    app.add_handler(MessageHandler(filters.Document.ALL, import_session_file))
     app.run_polling()
 
 if __name__ == "__main__":
