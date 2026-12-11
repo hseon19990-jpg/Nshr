@@ -1,4 +1,5 @@
 import asyncio, json, logging, os, re, time
+import urllib.request, urllib.error
 from collections import deque, defaultdict
 from datetime import datetime, timedelta, timezone
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as M, Update
@@ -28,6 +29,12 @@ OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
 DATA_DIR = os.environ.get("DATA_DIR", ".")   # مجلد حفظ db.json (اجعله على قرص دائم في الاستضافة)
 if not (BOT_TOKEN and API_ID and API_HASH and OWNER_ID):
     raise SystemExit("ضع BOT_TOKEN و API_ID و API_HASH و OWNER_ID في متغيرات البيئة أو ملف .env")
+
+# ربط بوت Strat: يسحب هذا البوت دوريًا الجلسات المستقلة الجاهزة من Strat
+# عبر GET /partner/external-sessions. الرابط والرمز يُضبطان من داخل هذا
+# البوت نفسه (قائمة الإعدادات)، وليس من متغيرات البيئة.
+STRAT_PULL_INTERVAL = 30
+
 os.makedirs(DATA_DIR, exist_ok=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
@@ -43,7 +50,8 @@ db = {"accounts": {}, "groups": [], "messages": [], "idx": 0, "running": True,
       "autojoin": True, "reply": True,
       "ids": {}, "names": {}, "inbox": {}, "seq": 0,
       "cap": 200, "quiet_on": False, "quiet_from": 0, "quiet_to": 7,
-      "notify": True, "disabled": [], "stats": {}}
+      "notify": True, "disabled": [], "stats": {},
+      "strat_url": "", "strat_key": ""}
 if os.path.exists(DB_FILE):
     db.update(json.load(open(DB_FILE, encoding="utf-8")))
 if db.get("text") and not db["messages"]:
@@ -129,6 +137,8 @@ def menu():
         [B(f"{on('notify')} إشعارات", callback_data="tg:notify"), B("🩺 فحص الحسابات", callback_data="health")],
         [B("📈 إحصائيات", callback_data="stats"), B("📊 السجل", callback_data="log")],
         [B("⏸ إيقاف" if db["running"] else "▶️ تشغيل", callback_data="toggle"), B("📋 عرض", callback_data="show")],
+        [B(f"{'🔗' if db['strat_url'] else '⛔'} رابط بوت Strat", callback_data="txt:strat_url"),
+         B(f"{'🔑' if db['strat_key'] else '⛔'} رمز ربط بوت Strat", callback_data="txt:strat_key")],
     ])
 
 def owner(f):
@@ -312,6 +322,20 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         k = d[4:]
         ctx.user_data["state"] = "num:" + k
         await q.message.reply_text(f"{SETTINGS[k][1]}\nالقيمة الحالية: {db[k]}\nأرسل القيمة الجديدة:")
+    elif d == "txt:strat_url":
+        ctx.user_data["state"] = "txt:strat_url"
+        cur = db["strat_url"] or "غير مضبوط"
+        await q.message.reply_text(
+            f"🔗 رابط بوت Strat الحالي: {cur}\n\n"
+            "أرسل رابط خدمة Strat العام (مثل: https://xxxxx.up.railway.app)\n"
+            "أرسل «حذف» لإلغائه.")
+    elif d == "txt:strat_key":
+        ctx.user_data["state"] = "txt:strat_key"
+        cur = f"مضبوط (آخره …{db['strat_key'][-4:]})" if db["strat_key"] else "غير مضبوط"
+        await q.message.reply_text(
+            f"🔑 رمز ربط بوت Strat الحالي: {cur}\n\n"
+            "أرسل نفس الرمز بالضبط الذي وضعته داخل بوت Strat في «رمز ربط بوت خارجي».\n"
+            "أرسل «حذف» لإلغائه.")
     elif d == "msgs":
         kb = [[B("➕ إضافة نص", callback_data="add_msg"), B("🗑 حذف نص", callback_data="del_msg")],
               [B("📋 عرض النصوص", callback_data="list_msg")]]
@@ -421,6 +445,16 @@ async def texts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         db["groups"].append(t); save()
         ctx.user_data.clear()
         await update.message.reply_text("تمت إضافة الكروب ✅", reply_markup=menu())
+    elif st == "txt:strat_url":
+        db["strat_url"] = "" if t in ("حذف", "delete", "-") else t.strip().rstrip("/")
+        save(); ctx.user_data.clear()
+        await update.message.reply_text(
+            "✅ تم ✅" if db["strat_url"] else "✅ أُلغي الرابط.", reply_markup=menu())
+    elif st == "txt:strat_key":
+        db["strat_key"] = "" if t in ("حذف", "delete", "-") else t.strip()
+        save(); ctx.user_data.clear()
+        await update.message.reply_text(
+            "✅ تم ✅" if db["strat_key"] else "✅ أُلغي الرمز.", reply_markup=menu())
     elif st and st.startswith("num:"):
         k = st[4:]
         if not t.isdigit() or int(t) < 1 or (k == "need" and int(t) > 200):
@@ -752,11 +786,77 @@ async def boot():
             note(f"تعذر تشغيل {p}: {type(e).__name__}")
         await asyncio.sleep(1)
 
+# ---------------- ربط بوت Strat (سحب حسابات جاهزة) ----------------
+def _fetch_strat_sessions():
+    url = db["strat_url"].strip().rstrip("/")
+    key = db["strat_key"].strip()
+    req = urllib.request.Request(
+        f"{url}/partner/external-sessions",
+        headers={"X-Partner-Key": key},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.load(resp)
+    return data.get("sessions", []) if isinstance(data, dict) else []
+
+async def _import_external_session(phone_hint, sess):
+    """يستورد جلسة واردة من Strat كحساب جديد في هذا البوت (دون تدخل المالك)."""
+    if not sess or phone_hint in db["accounts"]:
+        return
+    client = TelegramClient(StringSession(sess), API_ID, API_HASH)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            note(f"{phone_hint}: جلسة واردة من Strat غير صالحة (تجاهُل)")
+            return
+        me = await client.get_me()
+    except Exception as e:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        note(f"{phone_hint}: فشل استيراد جلسة من Strat ← {type(e).__name__}")
+        return
+
+    phone = ("+" + me.phone) if me and me.phone else phone_hint
+    if phone in db["accounts"]:
+        await client.disconnect()
+        return
+
+    db["accounts"][phone] = client.session.save()
+    db["ids"][phone] = me.id
+    db["names"][phone] = name_of(me)
+    save()
+    attach(phone, client)
+    clients[phone] = client
+    next_run.clear()
+    note(f"✅ استُورد رقم {phone} تلقائيًا من بوت Strat")
+    await tell(f"📥 انضم رقم جديد تلقائيًا من Strat: {phone}")
+
+async def strat_pull_worker():
+    while True:
+        await asyncio.sleep(STRAT_PULL_INTERVAL)
+        if not (db["strat_url"].strip() and db["strat_key"].strip()):
+            continue  # الربط غير مضبوط بعد من قائمة الإعدادات
+        try:
+            sessions = await asyncio.to_thread(_fetch_strat_sessions)
+        except urllib.error.HTTPError as e:
+            note(f"⚠️ رفض بوت Strat الطلب (HTTP {e.code}) — تأكد أن رمز الربط مطابق في البوتين")
+        except Exception as e:
+            note(f"⚠️ تعذر الاتصال ببوت Strat ← {type(e).__name__}")
+        else:
+            for item in sessions:
+                phone = str((item or {}).get("phone_number") or "").strip()
+                sess = (item or {}).get("session_string")
+                if phone and sess:
+                    await _import_external_session(phone, sess)
+
 async def post_init(app):
     global APP
     APP = app
     asyncio.create_task(boot())
     asyncio.create_task(worker())
+    asyncio.create_task(strat_pull_worker())
 
 async def post_shutdown(app):
     for c in list(clients.values()):
