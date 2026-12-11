@@ -1,0 +1,10 @@
+# أسرار وجلسات الحسابات - لا ترفعها أبدًا
+.env
+db.json
+data/
+*.session
+*.session-journal
+__pycache__/
+*.pyc
+venv/
+.venv/
