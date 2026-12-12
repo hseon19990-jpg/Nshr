@@ -139,6 +139,7 @@ def menu():
         [B("⏸ إيقاف" if db["running"] else "▶️ تشغيل", callback_data="toggle"), B("📋 عرض", callback_data="show")],
         [B(f"{'🔗' if db['strat_url'] else '⛔'} رابط بوت Strat", callback_data="txt:strat_url"),
          B(f"{'🔑' if db['strat_key'] else '⛔'} رمز ربط بوت Strat", callback_data="txt:strat_key")],
+        [B("📁 الملفات", callback_data="files")],
     ])
 
 def owner(f):
@@ -307,6 +308,29 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                          + (" ⚠️" if p in db["disabled"] else ""))
         return await q.message.reply_text(("\n".join(lines) or "لا توجد حسابات.")[:4000])
 
+    if d == "files":
+        return await q.message.reply_text("📁 الملفات:", reply_markup=M([
+            [B("📥 إضافة ملف", callback_data="files_import"), B("📤 استخراج ملف", callback_data="files_export")]]))
+    if d == "files_export":
+        payload = {k: db[k] for k in TRANSFER_KEYS if k in db}
+        path = os.path.join(DATA_DIR, "nshr_backup.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+        with open(path, "rb") as f:
+            await q.message.reply_document(
+                document=f, filename="nshr_backup.json",
+                caption="📦 ملف إعدادات هذا البوت (الكروبات، نصوص النشر، الإعدادات، رمز ورابط ربط Strat).\n"
+                        "لا يحتوي أي جلسات حسابات — البوت اللي يستورده يسحب حساباته الخاصة من بوت Strat "
+                        "بجلسات جديدة كليًا (جهاز جديد لكل رقم).")
+        return
+    if d == "files_import":
+        ctx.user_data["state"] = "files_import"
+        return await q.message.reply_text(
+            "📥 أرسل الآن ملف «nshr_backup.json» المُصدَّر من زر «استخراج ملف».\n\n"
+            "⚠️ تنبيه: هذا سيستبدل إعدادات هذا البوت الحالية (الكروبات، رمز الربط، النصوص...) "
+            "بما هو بالملف، ويمسح كل الحسابات الحالية هنا تمامًا، ثم يستورد حسابات جديدة "
+            "تلقائيًا من بوت Strat بجلسات جديدة كليًا (جهاز جديد منفصل لكل رقم).")
+
     if d == "add_num":
         ctx.user_data["state"] = "phone"
         await q.message.reply_text("أرسل الرقم بصيغة دولية مثل: +966500000000")
@@ -444,7 +468,9 @@ async def texts(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif st == "group":
         db["groups"].append(t); save()
         ctx.user_data.clear()
-        await update.message.reply_text("تمت إضافة الكروب ✅", reply_markup=menu())
+        for p, c in list(clients.items()):
+            asyncio.create_task(join_all_groups(p, c, groups=[t]))
+        await update.message.reply_text("تمت إضافة الكروب ✅ (وجارٍ ضم كل الحسابات له)", reply_markup=menu())
     elif st == "txt:strat_url":
         db["strat_url"] = "" if t in ("حذف", "delete", "-") else t.strip().rstrip("/")
         save(); ctx.user_data.clear()
@@ -513,7 +539,10 @@ async def _import_session_raw(update, ctx, raw):
 
 @owner
 async def import_session_file(update, ctx):
-    if ctx.user_data.get("state") != "import_session":
+    state = ctx.user_data.get("state")
+    if state == "files_import":
+        return await _import_backup_file(update, ctx)
+    if state != "import_session":
         return
     doc = update.message.document
     try:
@@ -523,6 +552,52 @@ async def import_session_file(update, ctx):
     except Exception as e:
         return await update.message.reply_text(f"❌ تعذّر قراءة الملف: {e}")
     await _import_session_raw(update, ctx, raw)
+
+async def _import_backup_file(update, ctx):
+    doc = update.message.document
+    try:
+        f = await ctx.bot.get_file(doc.file_id)
+        buf = await f.download_as_bytearray()
+        data = json.loads(bytes(buf).decode("utf-8", errors="ignore"))
+    except Exception as e:
+        ctx.user_data.clear()
+        return await update.message.reply_text(f"❌ تعذّر قراءة الملف: {e}", reply_markup=menu())
+    if not isinstance(data, dict) or not data:
+        ctx.user_data.clear()
+        return await update.message.reply_text("❌ هذا ليس ملف إعدادات بوت نشر صالح.", reply_markup=menu())
+
+    ctx.user_data.clear()
+    await update.message.reply_text(
+        "⏳ جارٍ تطبيق الإعدادات ومسح الحسابات القديمة، ثم استيراد حسابات جديدة من Strat...")
+
+    # افصل وامسح كل الحسابات الحالية بالكامل — هذا البوت يبدأ من حسابات جديدة فقط
+    for c in list(clients.values()):
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+    clients.clear(); joined.clear(); joins_log.clear()
+    db["accounts"] = {}; db["ids"] = {}; db["names"] = {}
+    db["inbox"] = {}; db["stats"] = {}; db["disabled"] = []
+
+    # طبّق فقط مفاتيح الإعدادات القابلة للنقل (لا جلسات هنا إطلاقًا)
+    for k in TRANSFER_KEYS:
+        if k in data:
+            db[k] = data[k]
+    save()
+    next_run.clear()
+
+    n, err = await strat_pull_once()
+    if err:
+        return await update.message.reply_text(
+            f"✅ طُبِّقت الإعدادات (كروبات: {len(db['groups'])}).\n"
+            f"❌ لكن تعذّر استيراد حسابات من Strat الآن: {err}\n"
+            "سيحاول البوت تلقائيًا كل 30 ثانية.", reply_markup=menu())
+    await update.message.reply_text(
+        f"✅ تم بنجاح.\nحسابات جديدة مستورَدة الآن من Strat: {n}\n"
+        f"كروبات: {len(db['groups'])} | نصوص النشر: {len(db['messages'])}\n"
+        "سيستمر البوت بسحب أي حسابات إضافية جاهزة كل 30 ثانية.",
+        reply_markup=menu())
 
 
 async def finish_login(update, ctx, client, phone):
@@ -536,7 +611,8 @@ async def finish_login(update, ctx, client, phone):
     pending.pop(update.effective_user.id, None)
     ctx.user_data.clear()
     next_run.clear()
-    await update.message.reply_text("تمت إضافة الرقم ✅", reply_markup=menu())
+    asyncio.create_task(join_all_groups(phone, client))
+    await update.message.reply_text("تمت إضافة الرقم ✅ (وجارٍ انضمامه لكل الكروبات)", reply_markup=menu())
 
 # ---------------- الحسابات (اتصال دائم + استقبال) ----------------
 def attach(phone, c):
@@ -681,6 +757,50 @@ async def join_all(c, phone, refs):
         await asyncio.sleep(2)
     return done
 
+# مفاتيح الإعدادات القابلة للنقل بين البوتات (بدون أي جلسات/حسابات)
+TRANSFER_KEYS = ["groups", "messages", "idx", "running", "interval", "need", "window",
+                  "force", "autojoin", "reply", "cap", "quiet_on", "quiet_from",
+                  "quiet_to", "notify", "strat_url", "strat_key"]
+
+def group_ref(g):
+    g = str(g).strip()
+    m = LINK.search(g)
+    if m:
+        x = m.group(1)
+        if x.startswith("+"):
+            return ("inv", x[1:])
+        if x.lower().startswith("joinchat/"):
+            return ("inv", x.split("/", 1)[1])
+        return ("user", x)
+    return ("user", g.lstrip("@"))
+
+async def join_group_ref(c, g):
+    kind, v = group_ref(g)
+    if kind == "inv":
+        await c(ImportChatInviteRequest(v))
+        return
+    ent = await resolve(c, v)
+    if not isinstance(ent, Channel):
+        return
+    await c(JoinChannelRequest(ent))
+
+async def join_all_groups(phone, c, groups=None):
+    """أي حساب يملك البوت جلسته ينضم مباشرة لكل كروبات النشر المضبوطة."""
+    ok = 0
+    for g in list(groups if groups is not None else db["groups"]):
+        try:
+            await join_group_ref(c, g)
+            ok += 1
+        except UserAlreadyParticipantError:
+            ok += 1
+        except Exception as e:
+            note(f"فشل انضمام {phone} ← {g}: {type(e).__name__}")
+            continue
+        await asyncio.sleep(2)
+    if ok:
+        st(phone)["join"] += ok
+    return ok
+
 async def attempt(phone, g):
     async with sem:
         try:
@@ -781,7 +901,9 @@ async def worker():
 async def boot():
     for p in list(db["accounts"]):
         try:
-            await get_client(p)
+            c = await get_client(p)
+            if c:
+                asyncio.create_task(join_all_groups(p, c))
         except Exception as e:
             note(f"تعذر تشغيل {p}: {type(e).__name__}")
         await asyncio.sleep(1)
@@ -830,26 +952,37 @@ async def _import_external_session(phone_hint, sess):
     attach(phone, client)
     clients[phone] = client
     next_run.clear()
+    asyncio.create_task(join_all_groups(phone, client))
     note(f"✅ استُورد رقم {phone} تلقائيًا من بوت Strat")
     await tell(f"📥 انضم رقم جديد تلقائيًا من Strat: {phone}")
+
+async def strat_pull_once():
+    """جولة واحدة لسحب الحسابات الجاهزة من Strat. يُرجع (عدد المستورد، رسالة خطأ أو None)."""
+    if not (db["strat_url"].strip() and db["strat_key"].strip()):
+        return 0, "⚠️ لم تُضبط بعد رابط ورمز ربط Strat."
+    try:
+        sessions = await asyncio.to_thread(_fetch_strat_sessions)
+    except urllib.error.HTTPError as e:
+        return 0, f"⚠️ رفض بوت Strat الطلب (HTTP {e.code}) — تأكد أن رمز الربط مطابق في البوتين"
+    except Exception as e:
+        return 0, f"⚠️ تعذر الاتصال ببوت Strat ← {type(e).__name__}"
+    n = 0
+    for item in sessions:
+        phone = str((item or {}).get("phone_number") or "").strip()
+        sess = (item or {}).get("session_string")
+        if phone and sess:
+            before = set(db["accounts"])
+            await _import_external_session(phone, sess)
+            if set(db["accounts"]) - before:
+                n += 1
+    return n, None
 
 async def strat_pull_worker():
     while True:
         await asyncio.sleep(STRAT_PULL_INTERVAL)
-        if not (db["strat_url"].strip() and db["strat_key"].strip()):
-            continue  # الربط غير مضبوط بعد من قائمة الإعدادات
-        try:
-            sessions = await asyncio.to_thread(_fetch_strat_sessions)
-        except urllib.error.HTTPError as e:
-            note(f"⚠️ رفض بوت Strat الطلب (HTTP {e.code}) — تأكد أن رمز الربط مطابق في البوتين")
-        except Exception as e:
-            note(f"⚠️ تعذر الاتصال ببوت Strat ← {type(e).__name__}")
-        else:
-            for item in sessions:
-                phone = str((item or {}).get("phone_number") or "").strip()
-                sess = (item or {}).get("session_string")
-                if phone and sess:
-                    await _import_external_session(phone, sess)
+        _, err = await strat_pull_once()
+        if err:
+            note(err)
 
 async def post_init(app):
     global APP
